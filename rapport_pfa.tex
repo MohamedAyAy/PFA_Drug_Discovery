@@ -289,6 +289,19 @@ Given the scale of the preprocessed dataset, model training is executed on the K
 \section{Phase 4: MLOps Industrialization and CI/CD}
 Transitioning the molecular graph pipeline from Jupyter notebooks to a robust production infrastructure is achieved using standard MLOps frameworks.
 
+\subsection{Project Directory Structure}
+To transition the codebase into an industrial-grade, maintainable repository, we restructured the project into standard software engineering folders:
+\begin{itemize}
+    \item \textbf{\texttt{scripts/}}: Executable utilities for local workflows (e.g. model registration and evaluation).
+    \begin{itemize}
+        \item \texttt{evaluate\_local.py}: High-performance local testing module utilizing CPU-only inference.
+        \item \texttt{log\_local\_mlflow.py}: Offline-to-local experiment registration script with Model Registry support.
+    \end{itemize}
+    \item \textbf{\texttt{preprocessed/}}: Data directory managed via DVC, containing serialized molecular graphs (\texttt{train\_graphs.pt}, \texttt{valid\_graphs.pt}, \texttt{test\_graphs.pt}) and scaling statistics.
+    \item \textbf{\texttt{pfa\_model/}}: Model checkpoint directory containing serialized weights (\texttt{gine\_best\_model.pth}, \texttt{gcn\_best\_model.pth}) and JSON training logs.
+    \item \textbf{\texttt{tests/}}: Continuous integration unit tests run via \texttt{pytest}.
+\end{itemize}
+
 \subsection{Data and Model Versioning with DVC}
 Large preprocessed datasets (\texttt{train\_graphs.pt}, \texttt{valid\_graphs.pt}, \texttt{test\_graphs.pt}) totaling 450 MB are tracked using Data Version Control (DVC). Light weight metadata tracker files (\texttt{preprocessed.dvc} and \texttt{pfa\_model.dvc}) are checked into Git, keeping the codebase small and modular while linking specific dataset versions to the model code.
 
@@ -296,8 +309,70 @@ Large preprocessed datasets (\texttt{train\_graphs.pt}, \texttt{valid\_graphs.pt
 To avoid running unstable external connection calls inside Kaggle containers, we implement an offline-training, local-tracking scheme:
 \begin{enumerate}
     \item \textbf{Offline Execution:} The training script runs on Kaggle and outputs two files: the weights of the best checkpoint (\texttt{\{model\_type\}\_best\_model.pth}) and a unified experiment JSON (\texttt{\{model\_type\}\_training\_results.json}) containing configuration parameters, epoch logs, and test results.
-    \item \textbf{Local Registry Upload:} Once these files are downloaded to the developer's laptop, a local script, \texttt{log\_local\_mlflow.py}, is run. This script parses the JSON and logs the run metadata, parameters, training curves, and model weights to a local MLflow Tracking Server.
+    \item \textbf{Local Registry Upload:} Once these files are downloaded to the developer's laptop, a local script, \texttt{log\_local\_mlflow.py}, is run. This script parses the JSON, rebuilds the model graph, loads the weights state, and registers the model directly under the local MLflow Tracking Server and Model Registry.
 \end{enumerate}
+
+\subsection{Local Inference and Evaluation Results}
+To enable rapid model validation without requiring active GPU/cloud environments, we implemented a dedicated local evaluation utility (\texttt{evaluate\_local.py}). 
+For inference, graph batching remains a strict requirement. In PyTorch Geometric, message passing and pooling operations rely on a batch index vector to map nodes to their respective graphs. Running inference on all 13,809 test graphs simultaneously would assemble a single massive graph (exceeding 350,000 nodes), causing system memory exhaustion. The evaluation script batches test graphs into chunks of size 256 to ensure standard compatibility and high throughput on standard laptop CPUs.
+
+A comparative evaluation was performed on the independent test partition (13,809 molecules) for both trained backbones:
+\begin{table}[H]
+\centering
+\begin{tabular}{lccc}
+\hline
+\textbf{Task Name} & \textbf{Metric Type} & \textbf{GCN Backbone} & \textbf{GINE Backbone} \\ \hline
+Bioavailability & ROC-AUC ($\uparrow$) & 0.6990 & 0.7519 \\
+Blood-Brain Barrier (BBB) & ROC-AUC ($\uparrow$) & 0.9026 & 0.9086 \\
+CYP1A2 Inhibition & ROC-AUC ($\uparrow$) & 0.9208 & 0.9386 \\
+CYP2C9 Inhibition & ROC-AUC ($\uparrow$) & 0.8848 & 0.9015 \\
+CYP2C19 Inhibition & ROC-AUC ($\uparrow$) & 0.8950 & 0.9063 \\
+CYP2D6 Inhibition & ROC-AUC ($\uparrow$) & 0.8695 & 0.8782 \\
+CYP3A4 Inhibition & ROC-AUC ($\uparrow$) & 0.8801 & 0.8999 \\
+hERG Toxicity & ROC-AUC ($\uparrow$) & 0.8438 & 0.8525 \\
+Aqueous Solubility (LogS) & RMSE ($\downarrow$) & 1.2824 & 1.2558 \\
+Lipophilicity (LogP) & RMSE ($\downarrow$) & 0.7331 & 0.6853 \\
+Acute Oral Toxicity (LD50) & RMSE ($\downarrow$) & 0.9696 & 0.8841 \\ \hline
+\textbf{Mean Classification ROC-AUC} & \textbf{Mean} & \textbf{0.8619} & \textbf{0.8797} \\
+\textbf{Mean Regression RMSE} & \textbf{Mean} & \textbf{0.9950} & \textbf{0.9417} \\ \hline
+\end{tabular}
+\caption{Model performance comparison on the independent test set.}
+\label{tab:evaluation_results}
+\end{table}
+
+The GINE backbone consistently outperforms standard GCN across all classification and regression tasks. This is directly attributed to GINE's ability to incorporate bond features (e.g. hybridization, conjugation, stereo flags) during the message-passing step, preserving critical chemical structure information that standard node-only GCN convolutions discard.
+
+\subsection{Local Model Registry and Version Management}
+Rather than simply logging training outputs as raw, loose files under experiment runs, we integrated the MLflow Model Registry. The script dynamically reconstructs the GNN architecture from the logged hyperparameters, loads the downloaded state dictionary, and registers it as a formal MLflow model wrapper under the name \texttt{DrugGNN\_\{BACKBONE\}}.
+This allows proper model tracking:
+\begin{itemize}
+    \item \textbf{Version History:} Every newly logged model is automatically registered as a new version (e.g. Version 1, Version 2) of the corresponding architecture.
+    \item \textbf{Deployment Stages:} Models can be transitioned through lifecycle stages (e.g. \textit{None}, \textit{Staging}, \textit{Production}) directly inside MLflow.
+    \item \textbf{Programmatic Loading:} Production models can be loaded programmatically for downstream FastAPI inference applications.
+\end{itemize}
+
+Figures \ref{fig:mlflow_runs}, \ref{fig:mlflow_models}, and \ref{fig:mlflow_model_details} demonstrate the localized MLflow Tracking and Model Registry dashboards containing the registered runs and models.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.95\textwidth]{my_files/mlflow_runs.png}
+    \caption{MLflow Tracking Dashboard showing local evaluation and training runs.}
+    \label{fig:mlflow_runs}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.95\textwidth]{my_files/mlflow_models.png}
+    \caption{MLflow Model Registry showcasing registered models \texttt{DrugGNN\_GINE} and \texttt{DrugGNN\_GCN}.}
+    \label{fig:mlflow_models}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.95\textwidth]{my_files/mlflow_model_details.png}
+    \caption{Model details and version management page for the registered \texttt{DrugGNN\_GINE} model.}
+    \label{fig:mlflow_model_details}
+\end{figure}
 
 \subsection{Continuous Integration and Unit Testing (Pytest)}
 To ensure software reliability, a test suite is established in \texttt{tests/test\_models.py}. Using synthetic graph batches, this suite tests:
