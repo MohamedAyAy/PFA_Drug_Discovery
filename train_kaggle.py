@@ -111,33 +111,35 @@ REG_IDX  = [TASK_IDX[t] for t in CFG["reg_tasks"]]
 CLF_IDX  = [TASK_IDX[t] for t in CFG["clf_tasks"]]
 
 # ── 4. Data Loading ───────────────────────────────────────────────────────────
-DATA_DIR = Path(CFG["data_dir"])
 OUT_DIR  = Path(CFG["output_dir"])
 
-print("\nLoading preprocessed graphs …")
-t0 = time.time()
-train_graphs = torch.load(DATA_DIR / "train_graphs.pt", weights_only=False)
-valid_graphs = torch.load(DATA_DIR / "valid_graphs.pt", weights_only=False)
-test_graphs  = torch.load(DATA_DIR / "test_graphs.pt",  weights_only=False)
-print(f"  Train: {len(train_graphs):,}  |  Val: {len(valid_graphs):,}  |  Test: {len(test_graphs):,}")
-print(f"  Loaded in {time.time()-t0:.1f}s")
+def get_dataloaders(cfg):
+    data_dir = Path(cfg["data_dir"])
+    print("\nLoading preprocessed graphs …")
+    t0 = time.time()
+    train_graphs = torch.load(data_dir / "train_graphs.pt", weights_only=False)
+    valid_graphs = torch.load(data_dir / "valid_graphs.pt", weights_only=False)
+    test_graphs  = torch.load(data_dir / "test_graphs.pt",  weights_only=False)
+    print(f"  Train: {len(train_graphs):,}  |  Val: {len(valid_graphs):,}  |  Test: {len(test_graphs):,}")
+    print(f"  Loaded in {time.time()-t0:.1f}s")
 
-# Free RAM immediately – we only need the list objects, not raw tensors on CPU
-gc.collect()
+    # Free RAM immediately – we only need the list objects, not raw tensors on CPU
+    gc.collect()
 
-train_loader = DataLoader(
-    train_graphs, batch_size=CFG["batch_size"], shuffle=True,
-    num_workers=CFG["num_workers"], pin_memory=True, drop_last=False
-)
-val_loader = DataLoader(
-    valid_graphs, batch_size=CFG["batch_size"] * 2, shuffle=False,
-    num_workers=CFG["num_workers"], pin_memory=True
-)
-test_loader = DataLoader(
-    test_graphs, batch_size=CFG["batch_size"] * 2, shuffle=False,
-    num_workers=CFG["num_workers"], pin_memory=True
-)
-print(f"  Batches → Train: {len(train_loader)}  Val: {len(val_loader)}  Test: {len(test_loader)}")
+    train_loader = DataLoader(
+        train_graphs, batch_size=cfg["batch_size"], shuffle=True,
+        num_workers=cfg["num_workers"], pin_memory=True, drop_last=False
+    )
+    val_loader = DataLoader(
+        valid_graphs, batch_size=cfg["batch_size"] * 2, shuffle=False,
+        num_workers=cfg["num_workers"], pin_memory=True
+    )
+    test_loader = DataLoader(
+        test_graphs, batch_size=cfg["batch_size"] * 2, shuffle=False,
+        num_workers=cfg["num_workers"], pin_memory=True
+    )
+    print(f"  Batches → Train: {len(train_loader)}  Val: {len(val_loader)}  Test: {len(test_loader)}")
+    return train_loader, val_loader, test_loader
 
 
 # ── 5. Model Architecture Backbones ───────────────────────────────────────────
@@ -172,19 +174,15 @@ class GCNBackbone(nn.Module):
         return h
 
 
-class NodeMLP(nn.Module):
+class NodeMLP(nn.Sequential):
     """Node-update MLP inside each GINEConv."""
     def __init__(self, in_dim: int, out_dim: int):
-        super().__init__()
-        self.net = nn.Sequential(
+        super().__init__(
             nn.Linear(in_dim, out_dim),
             nn.BatchNorm1d(out_dim),
             nn.ReLU(),
             nn.Linear(out_dim, out_dim),
         )
-
-    def forward(self, x):
-        return self.net(x)
 
 
 class GINEBackbone(nn.Module):
@@ -497,6 +495,9 @@ def main():
     print("\n" + "="*65)
     print(" PFA Drug Discovery – Multi-Task GNN Training")
     print("="*65)
+
+    # ── Load Dataloaders ──────────────────────────────────────────────────────
+    train_loader, val_loader, test_loader = get_dataloaders(CFG)
 
     # ── Build model ───────────────────────────────────────────────────────────
     model = DrugGNN(
