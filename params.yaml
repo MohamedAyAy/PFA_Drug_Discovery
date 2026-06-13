@@ -1,0 +1,17 @@
+# ── Model Configuration ────────────────────────────────────────────────────────
+model_type: "gine"             # Options: "gcn", "gine", "dmpnn"
+hidden_dim: 256                # Size of node/edge hidden vectors
+n_layers: 4                    # Number of message passing layers
+dropout: 0.20                  # Dropout rate for regularisation
+mlp_hidden: 256                # Width of task head MLPs
+
+# ── Training Hyperparameters ──────────────────────────────────────────────────
+batch_size: 128                # D-MPNN is heavier, might need 64 if out of memory
+epochs: 60                     # Maximum training epochs
+lr: 0.0003                     # Learning rate (3e-4)
+weight_decay: 0.00001          # L2 weight decay for AdamW
+patience: 10                   # Early stopping patience
+grad_clip: 1.0                 # Gradient clipping norm
+num_workers: 2                 # Number of dataloader workers
+reg_weight: 1.0                # Weight of regression tasks in loss
+clf_weight: 1.0                # Weight of classification tasks in loss

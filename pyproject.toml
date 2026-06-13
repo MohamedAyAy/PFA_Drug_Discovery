@@ -1,0 +1,25 @@
+[project]
+name = "pfa-drug-discovery"
+version = "0.1.0"
+description = "PFA Drug Discovery ADMET prediction project"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch",
+    "torch-geometric",
+    "rdkit",
+    "scikit-learn",
+    "pandas",
+    "numpy",
+    "mlflow",
+    "dvc",
+    "pytest"
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu" }]

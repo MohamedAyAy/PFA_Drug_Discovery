@@ -1,0 +1,316 @@
+\documentclass[12pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[english]{babel}
+\usepackage{amsmath, amssymb, graphicx}
+\usepackage{hyperref}
+\usepackage{geometry}
+\usepackage{booktabs}
+\usepackage{float}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{titlesec}
+\usepackage{microtype}
+
+\geometry{margin=1in}
+
+\title{
+    \vspace{-2cm}
+    \begin{center}
+        \rule{\linewidth}{0.5mm} \\[0.4cm]
+        \Huge \textbf{Projet de Fin d'Année (PFA)} \\[0.2cm]
+        \Large \textbf{MLOps Applied to Drug Discovery: \\ Graph Neural Networks for ADMET Prediction} \\[0.4cm]
+        \rule{\linewidth}{0.5mm}
+    \end{center}
+    \vspace{1cm}
+}
+
+\author{
+    \textbf{Author:} ACHAKOURI Mohamed \\
+    \textit{Filière:} Ingénierie de l'Intelligence Artificielle (2IA) \\
+    \textit{Institution:} ENSIAS
+}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+\thispagestyle{empty}
+
+\begin{abstract}
+The paradigm of drug discovery is undergoing a monumental shift with the integration of Artificial Intelligence (AI). This Projet de Fin d'Année (PFA) focuses on predicting the efficacy and ADMET (Absorption, Distribution, Metabolism, Excretion, and Toxicity) properties of drug candidates by modeling molecules as graph structures. We employ Graph Neural Networks (GNNs) and Graph Convolutional Neural Networks (GCNs) for complex predictive tasks: classification of binary ADMET endpoints, regression of continuous properties, and generative imputation of missing nodes to satisfy specific molecular criteria. This comprehensive report details the completed Exploratory Data Analysis (EDA) and data preprocessing phases, supported by an exhaustive suite of 14 analytical figures mapping the chemical space, dataset balance, and molecular descriptors. Furthermore, it delineates the mathematical formulation of the proposed GNN architecture trained via Kaggle GPU accelerators. Ultimately, it establishes a robust, scalable MLOps pipeline integrating DVC, MLflow, Pytest, and CI/CD tools to bridge cloud training with local deployment on an Ubuntu 24 environment.
+\end{abstract}
+
+\newpage
+\tableofcontents
+\newpage
+
+\section{Introduction}
+\subsection{Context and Motivation}
+The traditional drug discovery pipeline is notoriously time-consuming and capital-intensive, often requiring over a decade and billions of dollars to bring a novel therapeutic from conceptualization to market. A significant bottleneck is the empirical evaluation of a compound's ADMET properties. Identifying problematic toxicity or poor absorption early in the pipeline is critical to reducing attrition rates in later clinical stages.
+
+In recent years, deep learning has emerged as a powerful tool to computationally predict these properties. Specifically, representing molecules as graphs---where atoms serve as nodes and chemical bonds as edges---preserves the complex topological and structural features that traditional 1D (SMILES strings) or fixed-size 2D (Morgan fingerprints) representations often lose.
+
+\subsection{Project Objectives}
+This project is structured around three primary computational paradigms:
+\begin{enumerate}
+    \item \textbf{Classification:} Predicting binary properties across 8 ADMET endpoints (e.g., Bioavailability, Blood-Brain Barrier permeability, CYP isozyme inhibitions, and hERG toxicity).
+    \item \textbf{Regression:} Estimating continuous values for 3 crucial properties: Aqueous Solubility (LogS), Lipophilicity (LogP), and Acute Toxicity (LD50).
+    \item \textbf{Generative Node Prediction:} A specialized generative task where partial molecular graphs with missing nodes are provided, and the model must predict the identity and properties of these nodes to fulfill desired ADMET criteria.
+\end{enumerate}
+
+To ensure that the predictive models are production-ready systems, this project strictly adheres to MLOps methodologies, guaranteeing reproducibility, scalability, and robust deployment pipelines.
+
+\section{Phase 1: Exploratory Data Analysis (EDA)}
+The foundation of any robust machine learning pipeline is a profound understanding of the underlying data. We utilized datasets from the Therapeutics Data Commons (TDC), aggregating a total of 37,273 unique molecules across 11 distinct tasks.
+
+\subsection{Dataset Overview and Multi-task Sparsity}
+The dataset is inherently multi-task, but highly sparse. No single molecule contains ground-truth labels for all 11 tasks. 
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.8\textwidth]{my_files/01_dataset_sizes.png}
+    \caption{Overview of dataset sizes across the 11 ADMET tasks. Tasks like CYP inhibition are well-represented, whereas Bioavailability and hERG are significantly smaller.}
+    \label{fig:dataset_sizes}
+\end{figure}
+
+To model this effectively, we construct a unified multi-task label matrix with a corresponding binary mask.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.8\textwidth]{my_files/14_multitask_sparsity.png}
+    \caption{Multi-task sparsity matrix visualizing the presence (or absence) of labels across the chemical space for all 11 endpoints.}
+    \label{fig:multitask_sparsity}
+\end{figure}
+
+\subsection{Target Distributions and Class Imbalance}
+A critical challenge identified during EDA is the inherent class imbalance in the classification tasks and the skewed distributions in regression tasks.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.85\textwidth]{my_files/03_classification_balance.png}
+    \caption{Class balance in classification tasks. A significant skew is observed in endpoints like hERG and BBB, necessitating stratified sampling and potentially weighted loss functions during optimization.}
+    \label{fig:classification_balance}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.85\textwidth]{my_files/02_regression_distributions.png}
+    \caption{Distributions of regression targets (Solubility, Lipophilicity, and LD50). The varying means and variances dictate the strict use of Standardization (zero mean, unit variance) fitted exclusively on the training sets.}
+    \label{fig:regression_distributions}
+\end{figure}
+
+\subsection{Molecular Descriptors and SMILES Analysis}
+To understand the physicochemical properties defining our dataset, we extracted global molecular descriptors including Molecular Weight, LogP, Num H-Donors, Num H-Acceptors, and Topological Polar Surface Area (TPSA).
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.85\textwidth]{my_files/04_descriptor_distributions.png}
+    \caption{Distributions of computed molecular descriptors. These metrics largely follow Lipinski's Rule of Five, indicating a dataset composed primarily of drug-like molecules.}
+    \label{fig:descriptor_distributions}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.85\textwidth]{my_files/05_descriptor_boxplots.png}
+    \caption{Boxplots of molecular descriptors identifying the spread and presence of outliers in properties like Molecular Weight and TPSA.}
+    \label{fig:descriptor_boxplots}
+\end{figure}
+
+We further analyzed the length and composition of the SMILES strings, which act as a proxy for structural complexity.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.85\textwidth]{my_files/06_smiles_analysis.png}
+    \caption{Analysis of SMILES string lengths and atomic composition across the dataset.}
+    \label{fig:smiles_analysis}
+\end{figure}
+
+\subsection{Chemical Space and Scaffold Diversity}
+To evaluate the structural diversity of our molecular corpus, we extracted Murcko scaffolds and mapped the chemical space using Principal Component Analysis (PCA) on Morgan fingerprints and continuous descriptors.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.85\textwidth]{my_files/07_chemical_space_pca.png}
+    \caption{PCA projection of the chemical space, revealing clusters of structural analogs and the overall diversity of the molecular compounds.}
+    \label{fig:chemical_space_pca}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.85\textwidth]{my_files/09_scaffold_diversity.png}
+    \caption{Analysis of Murcko Scaffold diversity. A high count of unique scaffolds confirms that the dataset covers a broad spectrum of chemotypes, mitigating the risk of the model simply memorizing simple molecular backbones.}
+    \label{fig:scaffold_diversity}
+\end{figure}
+
+\subsection{Multi-task Correlations and Outlier Detection}
+Given that we aim to train a unified multi-task network, understanding the correlation and overlap between different ADMET endpoints is vital. 
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.85\textwidth]{my_files/08_overlap_heatmap.png}
+    \caption{Heatmap illustrating the dataset overlap between different ADMET endpoints. High overlap indicates molecules evaluated across multiple assays.}
+    \label{fig:overlap_heatmap}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.85\textwidth]{my_files/10_correlation_analysis.png}
+    \caption{Correlation matrix between the various biological endpoints. Positive correlations between specific CYP inhibitors suggest shared enzyme-binding motifs, reinforcing the hypothesis that joint representation learning (multi-task GNN) will act as a strong inductive bias.}
+    \label{fig:correlation_analysis}
+\end{figure}
+
+Finally, rigorous outlier detection was performed using Isolation Forests and clustering techniques to ensure anomalous compounds do not heavily bias the training of the neural network.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.85\textwidth]{my_files/11_outlier_detection.png}
+    \caption{Outlier detection in the chemical space ensuring robust model training.}
+    \label{fig:outlier_detection}
+\end{figure}
+
+
+\section{Phase 2: Data Preprocessing and Graph Construction}
+The raw dataset comprised SMILES strings. To prepare this data for Graph Neural Networks, an exhaustive preprocessing pipeline was developed utilizing \texttt{RDKit} and \texttt{PyTorch Geometric (PyG)}.
+
+\subsection{SMILES Standardization Pipeline}
+Raw SMILES strings are notoriously inconsistent and may include extraneous information (like counter-ions) that confound message-passing networks. Our standardization pipeline executed four strict steps:
+\begin{enumerate}
+    \item \textbf{Parsing \& Validity Check:} Ensured RDKit successfully interpreted the SMILES.
+    \item \textbf{Largest Fragment Selection:} Stripped salts and retained only the main active pharmaceutical ingredient (API).
+    \item \textbf{Neutralization:} Uncharged formal charges where chemically logical to unify tautomeric and ionized states into a standard base form.
+    \item \textbf{Canonicalization:} Converted the cleaned molecule into a unique, deterministic canonical SMILES representation to safely eliminate duplicates across the 11 datasets.
+\end{enumerate}
+This pipeline resulted in the removal of only 2 definitively invalid SMILES out of over 37,000, demonstrating high data fidelity.
+
+\subsection{Graph Featurization}
+Each standardized molecule was mathematically transformed into a directed graph $G = (V, E)$, where $V$ denotes the atomic nodes and $E$ represents the covalent bonds. 
+
+\subsubsection{Atom Features (Node Matrix $X \in \mathbb{R}^{N \times 50}$)}
+Each atom is embedded into a comprehensive 50-dimensional feature vector encompassing:
+\begin{itemize}
+    \item \textbf{Atom Type (11 dims):} One-hot encoding of the element (C, N, O, S, F, Cl, Br, I, P, Si, or 'other').
+    \item \textbf{Degree (8 dims):} One-hot encoding of the number of covalent bonds (0-6 + 'other').
+    \item \textbf{Formal Charge (6 dims):} One-hot encoding (-2, -1, 0, 1, 2 + 'other').
+    \item \textbf{Hybridization (6 dims):} SP, SP2, SP3, SP3D, SP3D2, or 'other'.
+    \item \textbf{Hydrogen Count (6 dims):} Explicit and implicit hydrogens attached.
+    \item \textbf{Aromaticity \& Ring (2 dims):} Binary flags indicating if the atom is aromatic and/or in a ring.
+    \item \textbf{Chirality (4 dims):} Tetrahedral CW, CCW, Unspecified, 'other'.
+    \item \textbf{Ring Size (7 dims):} Indicates if the atom is in a ring of size 3, 4, 5, 6, 7, 8, or 'other'.
+\end{itemize}
+
+\subsubsection{Bond Features (Edge Matrix $E_{\text{attr}} \in \mathbb{R}^{2E \times 12}$)}
+Each chemical bond is modeled as two directed edges. Each edge is embedded into a 12-dimensional vector:
+\begin{itemize}
+    \item \textbf{Bond Type (5 dims):} Single, double, triple, aromatic, 'other'.
+    \item \textbf{Conjugation \& Ring Status (2 dims):} Binary flags.
+    \item \textbf{Stereochemistry (5 dims):} None, Any, E, Z, 'other'.
+\end{itemize}
+
+\subsection{Scaffold Splitting and Dataset Partitioning}
+As demonstrated in the EDA, random splitting heavily biases predictive models by leaking similar chemical structures between train and test sets. We strictly enforced \textbf{scaffold splitting} based on the Bemis-Murcko framework.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.85\textwidth]{my_files/12_split_chemical_space.png}
+    \caption{Chemical space projection of the Train/Valid/Test splits. Scaffold splitting ensures the validation and test sets occupy slightly different regions of the chemical space, enforcing a robust evaluation of generalizability.}
+    \label{fig:split_chemical_space}
+\end{figure}
+
+The resulting partition sizes are:
+\begin{itemize}
+    \item \textbf{Training Set:} 30,228 graphs
+    \item \textbf{Validation Set:} 7,720 graphs
+    \item \textbf{Testing Set:} 13,809 graphs
+\end{itemize}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.85\textwidth]{my_files/13_split_label_distribution.png}
+    \caption{Distribution of target labels across the Train/Valid/Test splits, validating that despite the scaffold split, the underlying label distributions remain relatively homogeneous.}
+    \label{fig:split_label_distribution}
+\end{figure}
+
+
+\section{Phase 3: Proposed Architecture and Training Strategy}
+
+\subsection{Graph Neural Network Backbone}
+We propose utilizing a Directed Message Passing Neural Network (D-MPNN) combined with a Graph Convolutional Network (GCN) paradigm. The architecture relies on the principle of message passing, where node features are iteratively updated by aggregating information from their local topological neighborhood.
+
+The layer-wise update rule for a standard GCN can be denoted as:
+\begin{equation}
+    H^{(l+1)} = \sigma \left( \tilde{D}^{-\frac{1}{2}} \tilde{A} \tilde{D}^{-\frac{1}{2}} H^{(l)} W^{(l)} \right)
+\end{equation}
+Where $\tilde{A}$ is the adjacency matrix with added self-loops, $\tilde{D}$ is the degree matrix, $H^{(l)}$ is the hidden state at layer $l$, $W^{(l)}$ represents the trainable weights, and $\sigma$ is a non-linear activation function (e.g., ReLU).
+
+For D-MPNNs, messages $m_{vw}$ are passed along directed edges (bonds), which has proven empirically superior for molecular properties as it intuitively captures the directional flow of atomic valence interactions:
+\begin{equation}
+    h_v^{(l+1)} = \text{Update}\left( h_v^{(l)}, \sum_{w \in \mathcal{N}(v)} \text{Message}(h_v^{(l)}, h_w^{(l)}, e_{vw}) \right)
+\end{equation}
+
+\subsection{Multi-Task Readout and Masked Loss Formulation}
+After $K$ message-passing steps, a global pooling mechanism (Readout) aggregates the node embeddings into a fixed-size vector representing the entire molecule:
+\begin{equation}
+    z_G = \text{Readout}\left( \{ h_v^{(K)} \mid v \in G \} \right)
+\end{equation}
+We will utilize an Attention-based or Sum readout strategy. This global representation $z_G$ is then passed into 11 parallel Multilayer Perceptrons (MLPs), representing the 11 task heads.
+
+Because the label matrix contains missing values (represented as NaNs in preprocessing), a Masked Loss formulation is mandatory. The total loss for molecule $i$ is:
+\begin{equation}
+    \mathcal{L}_i = \sum_{t \in \text{Tasks}} m_{i,t} \cdot \mathcal{L}_{\text{task}}( \hat{y}_{i,t}, y_{i,t} )
+\end{equation}
+Where $m_{i,t} \in \{0, 1\}$ is the boolean mask indicator extracted during the graph construction phase, effectively ignoring gradients for tasks where the molecule has no ground truth label. $\mathcal{L}_{\text{task}}$ represents Binary Cross Entropy (BCE) for classification and Mean Squared Error (MSE) for regression.
+
+\subsection{Training Environment: Kaggle Dual T4 GPUs}
+Given the heavy computational requirements of processing over 37,000 graphs with dense 50-dimensional features, model training will be executed on the Kaggle platform utilizing dual NVIDIA T4 GPUs. 
+\begin{itemize}
+    \item \textbf{Batching:} \texttt{torch\_geometric.loader.DataLoader} grouping disjoint subgraphs. Batch size set to 64--128, optimized for T4 VRAM.
+    \item \textbf{Optimizer:} AdamW with weight decay to prevent overfitting.
+    \item \textbf{Scheduler:} \texttt{ReduceLROnPlateau} tracking the composite validation loss.
+    \item \textbf{Artifact Migration:} Post-training, optimal model weights (\texttt{.pth}) and hyperparameter logs will be migrated to the local Ubuntu 24 workstation for deployment.
+\end{itemize}
+
+\section{Phase 4: MLOps Industrialization and CI/CD}
+Transitioning from experimental Jupyter notebooks to a robust production environment is the core philosophy of this PFA. A rigid MLOps framework ensures that iterative changes in model architecture or data pipelines are tracked, reproducible, and safely deployed.
+
+\subsection{Data and Model Versioning with DVC}
+The preprocessed graph datasets (\texttt{train\_graphs.pt}, \texttt{valid\_graphs.pt}, \texttt{test\_graphs.pt}) constitute approximately 450 MB of binary data. Tracking these directly with Git violates repository limits and degrades performance. 
+\textbf{Data Version Control (DVC)} will be integrated to:
+\begin{itemize}
+    \item Version control the entire \texttt{preprocessed/} artifact directory.
+    \item Link binary data versions securely to specific Git commits via lightweight \texttt{.dvc} files.
+    \item Facilitate seamless synchronization of the exact dataset version required for a specific GNN architecture iteration.
+\end{itemize}
+
+\subsection{Experiment Tracking via MLflow}
+As training occurs dynamically on Kaggle and inference on the local Ubuntu machine, \textbf{MLflow} serves as the central orchestration hub bridging the two distinct environments.
+\begin{itemize}
+    \item \textbf{Experiment Tracking:} During Kaggle execution, critical metrics (Train/Val Loss, ROC-AUC, RMSE) and architecture hyperparameters (Number of GNN layers, hidden dimensions, learning rate) will be logged remotely to an MLflow Tracking Server.
+    \item \textbf{Model Registry:} The best-performing PyTorch models will be versioned and registered in MLflow. The local Ubuntu environment can subsequently pull the latest "Production" model directly via the MLflow API for local evaluation.
+\end{itemize}
+
+\subsection{Continuous Integration and Code Quality (Pytest)}
+To guarantee software reliability---especially when refactoring complex PyG data loaders and custom message-passing loss functions---a comprehensive suite of unit tests will be developed using \textbf{Pytest}.
+The CI pipeline will continuously verify:
+\begin{itemize}
+    \item The deterministic output of the SMILES standardization function.
+    \item The dimensional integrity of the graph tensors ($N \times 50$ for nodes, $2E \times 12$ for edges).
+    \item The accurate penalization dynamics of the masked loss function on synthetic batch data.
+\end{itemize}
+
+\subsection{Deployment: Docker and CI/CD Pipeline}
+\begin{itemize}
+    \item \textbf{Dockerization:} The inference application---likely a FastAPI endpoint wrapping the PyTorch model---will be strictly containerized. This completely mitigates dependency conflicts, ensuring the required CUDA toolkits and PyTorch Geometric dependencies match perfectly between the host and container environments.
+    \item \textbf{CI/CD via GitHub Actions:} Every push to the main repository branch will trigger the automated Pytest suite. Upon successful execution, the Docker image is automatically rebuilt and can be deployed locally on the Ubuntu 24 machine, enabling immediate utilization of the latest model architecture.
+\end{itemize}
+
+\section{Conclusion and Future Perspectives}
+This detailed report documents the successful formulation of a robust, multi-task framework for predicting ADMET properties using cutting-edge Graph Neural Networks. Phase 1 (EDA) confirmed the structural diversity and complex multi-task nature of the data, while Phase 2 resulted in the rigorous standardization and featurization of over 37,000 molecular graphs.
+
+The mathematical formulation of the D-MPNN architecture in Phase 3 establishes a robust methodology for handling sparse data via masked losses, prepared for large-scale GPU training. Finally, Phase 4 guarantees that this project transcends academic prototyping by embedding industrial MLOps standards—DVC, MLflow, Pytest, and Docker. 
+
+The immediate next milestones encompass the execution of Kaggle-based training scripts, the registration of the resultant models in MLflow, and the orchestration of the CI/CD pipeline for local Ubuntu inference, culminating in a state-of-the-art, scalable tool for automated Drug Discovery.
+
+\end{document}

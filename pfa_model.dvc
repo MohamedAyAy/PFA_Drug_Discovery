@@ -1,0 +1,6 @@
+outs:
+- md5: d87b9bc165402dce7cf33e5a34467efa.dir
+  size: 12979846
+  nfiles: 7
+  hash: md5
+  path: pfa_model

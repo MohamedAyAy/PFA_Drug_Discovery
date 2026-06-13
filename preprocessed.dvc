@@ -1,0 +1,6 @@
+outs:
+- md5: 80d02376b03293365695ffab71e559b0.dir
+  size: 472949240
+  nfiles: 5
+  hash: md5
+  path: preprocessed
