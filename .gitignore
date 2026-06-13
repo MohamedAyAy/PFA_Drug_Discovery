@@ -16,3 +16,5 @@ wheels/
 *.toc
 /preprocessed
 /pfa_model
+mlflow.db
+mlruns/
