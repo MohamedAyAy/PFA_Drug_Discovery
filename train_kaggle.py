@@ -8,7 +8,7 @@
 # ── 0. Install missing packages ───────────────────────────────────────────────
 import subprocess, sys
 
-for pkg in ["torch-geometric", "mlflow"]:
+for pkg in ["torch-geometric", "mlflow", "pyyaml"]:
     subprocess.run([sys.executable, "-m", "pip", "install", pkg, "-q"],
                    capture_output=True)
 
@@ -16,6 +16,7 @@ for pkg in ["torch-geometric", "mlflow"]:
 import os, json, pickle, time, warnings, gc
 from pathlib import Path
 from collections import defaultdict
+import yaml
 
 import numpy as np
 import torch
@@ -28,9 +29,14 @@ import torch_geometric
 from torch_geometric.data import Data
 from torch_geometric.loader import DataLoader
 from torch_geometric.nn import (
-    GINEConv, global_mean_pool, global_max_pool,
+    GINEConv, GCNConv, global_mean_pool, global_max_pool,
     BatchNorm
 )
+# Fallback for scatter in case of different PyG versions
+try:
+    from torch_geometric.utils import scatter
+except ImportError:
+    from torch_scatter import scatter
 
 from sklearn.metrics import roc_auc_score, mean_squared_error
 import mlflow
@@ -43,29 +49,41 @@ print(f"GPU count     : {torch.cuda.device_count()}")
 for i in range(torch.cuda.device_count()):
     print(f"  GPU {i}: {torch.cuda.get_device_name(i)}")
 
-# ── 2. Config ─────────────────────────────────────────────────────────────────
+# ── 2. Load DVC / local params.yaml ───────────────────────────────────────────
+try:
+    with open("params.yaml", "r") as f:
+        local_params = yaml.safe_load(f)
+    print("Successfully loaded configuration from params.yaml")
+except Exception as e:
+    print(f"No params.yaml found or error reading it ({e}). Using default configs.")
+    local_params = {}
+
+# ── 3. Config ─────────────────────────────────────────────────────────────────
 CFG = {
     # Paths (Kaggle input)
     "data_dir"     : "/kaggle/input/pfa-drug-preprocessed/preprocessed",
     "output_dir"   : "/kaggle/working",
 
-    # Architecture
+    # Architecture selection
+    "model_type"   : local_params.get("model_type", "gine"),  # "gcn", "gine", or "dmpnn"
     "atom_dim"     : 50,
     "bond_dim"     : 12,
     "n_tasks"      : 11,
-    "hidden_dim"   : 256,       # GINE hidden channels
-    "n_layers"     : 4,         # number of GIN message-passing layers
-    "dropout"      : 0.20,
-    "mlp_hidden"   : 256,       # task-head MLP width
+    "hidden_dim"   : local_params.get("hidden_dim", 256),
+    "n_layers"     : local_params.get("n_layers", 4),
+    "dropout"      : local_params.get("dropout", 0.20),
+    "mlp_hidden"   : local_params.get("mlp_hidden", 256),
 
     # Training
-    "batch_size"   : 128,       # T4 x2 → can push to 128 comfortably
-    "epochs"       : 60,
-    "lr"           : 3e-4,
-    "weight_decay" : 1e-5,
-    "patience"     : 10,        # early stopping patience
-    "grad_clip"    : 1.0,
+    "batch_size"   : local_params.get("batch_size", 128),
+    "epochs"       : local_params.get("epochs", 60),
+    "lr"           : float(local_params.get("lr", 3e-4)),
+    "weight_decay" : float(local_params.get("weight_decay", 1e-5)),
+    "patience"     : local_params.get("patience", 10),
+    "grad_clip"    : local_params.get("grad_clip", 1.0),
     "num_workers"  : 2,
+    "reg_weight"   : float(local_params.get("reg_weight", 1.0)),
+    "clf_weight"   : float(local_params.get("clf_weight", 1.0)),
 
     # Tasks
     "task_names"   : [
@@ -92,7 +110,7 @@ TASK_IDX = {name: i for i, name in enumerate(CFG["task_names"])}
 REG_IDX  = [TASK_IDX[t] for t in CFG["reg_tasks"]]
 CLF_IDX  = [TASK_IDX[t] for t in CFG["clf_tasks"]]
 
-# ── 3. Data Loading ───────────────────────────────────────────────────────────
+# ── 4. Data Loading ───────────────────────────────────────────────────────────
 DATA_DIR = Path(CFG["data_dir"])
 OUT_DIR  = Path(CFG["output_dir"])
 
@@ -122,19 +140,36 @@ test_loader = DataLoader(
 print(f"  Batches → Train: {len(train_loader)}  Val: {len(val_loader)}  Test: {len(test_loader)}")
 
 
-# ── 4. Model Architecture ─────────────────────────────────────────────────────
-class EdgeMLP(nn.Module):
-    """Small MLP used inside GINEConv to transform edge features."""
-    def __init__(self, edge_dim: int, hidden_dim: int):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(edge_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim),
-        )
+# ── 5. Model Architecture Backbones ───────────────────────────────────────────
 
-    def forward(self, x):
-        return self.net(x)
+class GCNBackbone(nn.Module):
+    """
+    Standard Node-based GCN baseline. Ignores edge features.
+    """
+    def __init__(self, atom_dim: int, hidden_dim: int, n_layers: int, dropout: float):
+        super().__init__()
+        self.input_proj = nn.Sequential(
+            nn.Linear(atom_dim, hidden_dim),
+            nn.BatchNorm1d(hidden_dim),
+            nn.ReLU(),
+        )
+        self.convs = nn.ModuleList()
+        self.bns   = nn.ModuleList()
+        for _ in range(n_layers):
+            self.convs.append(GCNConv(hidden_dim, hidden_dim))
+            self.bns.append(nn.BatchNorm1d(hidden_dim))
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, batch):
+        x, edge_index = batch.x, batch.edge_index
+        h = self.input_proj(x)
+        for conv, bn in zip(self.convs, self.bns):
+            h_new = conv(h, edge_index)
+            h_new = bn(h_new)
+            h_new = F.relu(h_new)
+            h_new = self.dropout(h_new)
+            h = h + h_new  # Residual connection
+        return h
 
 
 class NodeMLP(nn.Module):
@@ -150,6 +185,107 @@ class NodeMLP(nn.Module):
 
     def forward(self, x):
         return self.net(x)
+
+
+class GINEBackbone(nn.Module):
+    """
+    GINE message-passing layers (incorporating edge features).
+    """
+    def __init__(self, atom_dim: int, bond_dim: int, hidden_dim: int, n_layers: int, dropout: float):
+        super().__init__()
+        self.input_proj = nn.Sequential(
+            nn.Linear(atom_dim, hidden_dim),
+            nn.BatchNorm1d(hidden_dim),
+            nn.ReLU(),
+        )
+        self.convs = nn.ModuleList()
+        self.bns   = nn.ModuleList()
+        for _ in range(n_layers):
+            node_mlp = NodeMLP(hidden_dim, hidden_dim)
+            conv = GINEConv(nn=node_mlp, edge_dim=bond_dim, train_eps=True)
+            self.convs.append(conv)
+            self.bns.append(BatchNorm(hidden_dim))
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, batch):
+        x, edge_index, edge_attr = batch.x, batch.edge_index, batch.edge_attr
+        h = self.input_proj(x)
+        for conv, bn in zip(self.convs, self.bns):
+            h_new = conv(h, edge_index, edge_attr)
+            h_new = bn(h_new)
+            h_new = F.relu(h_new)
+            h_new = self.dropout(h_new)
+            h = h + h_new  # Residual connection
+        return h
+
+
+class DMPNNBackbone(nn.Module):
+    """
+    Custom Directed Message Passing (D-MPNN) backbone modeled after Chemprop.
+    Passes messages along directed edges to prevent feedback loops.
+    """
+    def __init__(self, atom_dim: int, bond_dim: int, hidden_dim: int, n_layers: int, dropout: float):
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        self.n_layers    = n_layers
+
+        # Project concatenated (source atom + bond) features
+        self.edge_init = nn.Sequential(
+            nn.Linear(atom_dim + bond_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(dropout)
+        )
+
+        # Message updates layer
+        self.msg_update = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(dropout)
+        )
+
+        # Final node representation initializer
+        self.node_init = nn.Sequential(
+            nn.Linear(atom_dim + hidden_dim, hidden_dim),
+            nn.BatchNorm1d(hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(dropout)
+        )
+
+    def forward(self, batch):
+        x, edge_index, edge_attr = batch.x, batch.edge_index, batch.edge_attr
+        num_nodes = x.size(0)
+        num_edges = edge_index.size(1)
+
+        if num_edges == 0:
+            return torch.zeros((num_nodes, self.hidden_dim), device=x.device)
+
+        row, col = edge_index  # row: source, col: target
+
+        # Initial edge states: h_e^0 = init([x_row || e_attr])
+        x_row = x[row]
+        edge_input = torch.cat([x_row, edge_attr], dim=-1)
+        h_edge_0 = self.edge_init(edge_input)
+        h_edge = h_edge_0
+
+        # Precompute reverse edge index: e ^ 1
+        reverse_idx = torch.arange(num_edges, device=x.device) ^ 1
+
+        # Message passing layers
+        for _ in range(self.n_layers):
+            # node_sum[u] is the sum of edge messages ending at node u
+            node_sum = scatter(h_edge, col, dim=0, dim_size=num_nodes, reduce="sum")
+            # For edge e = row -> col, incoming message is sum at row minus reverse edge state (feedback loop avoidance)
+            m_edge = node_sum[row] - h_edge[reverse_idx]
+            # Update edge state
+            h_edge = torch.relu(h_edge_0 + self.msg_update(m_edge))
+
+        # Aggregate final edge states ending at each node u
+        m_node = scatter(h_edge, col, dim=0, dim_size=num_nodes, reduce="sum")
+
+        # Combine original node features with aggregated edge states
+        node_features = torch.cat([x, m_node], dim=-1)
+        h_node = self.node_init(node_features)
+        return h_node
 
 
 class TaskHead(nn.Module):
@@ -172,16 +308,11 @@ class TaskHead(nn.Module):
 
 class DrugGNN(nn.Module):
     """
-    Multi-task Graph Neural Network for ADMET prediction.
-
-    Architecture:
-        Input projection → N × GINE layers (with edge features) →
-        Concat(global_mean_pool, global_max_pool) →
-        11 parallel task heads (8 classification + 3 regression)
+    Multi-task Graph Neural Network supporting GCN, GINE, and D-MPNN backbones.
     """
-
     def __init__(
         self,
+        model_type: str   = "gine",
         atom_dim:   int   = 50,
         bond_dim:   int   = 12,
         hidden_dim: int   = 256,
@@ -191,63 +322,34 @@ class DrugGNN(nn.Module):
         mlp_hidden: int   = 256,
     ):
         super().__init__()
+        self.model_type = model_type.lower()
 
-        # ── Input projection ──────────────────────────────────────────────────
-        self.input_proj = nn.Sequential(
-            nn.Linear(atom_dim, hidden_dim),
-            nn.BatchNorm1d(hidden_dim),
-            nn.ReLU(),
-        )
+        if self.model_type == "gcn":
+            self.backbone = GCNBackbone(atom_dim, hidden_dim, n_layers, dropout)
+        elif self.model_type == "gine":
+            self.backbone = GINEBackbone(atom_dim, bond_dim, hidden_dim, n_layers, dropout)
+        elif self.model_type == "dmpnn":
+            self.backbone = DMPNNBackbone(atom_dim, bond_dim, hidden_dim, n_layers, dropout)
+        else:
+            raise ValueError(f"Unknown model_type: {model_type}")
 
-        # ── GINE message-passing layers ───────────────────────────────────────
-        self.convs = nn.ModuleList()
-        self.bns   = nn.ModuleList()
-        for i in range(n_layers):
-            in_dim  = hidden_dim
-            out_dim = hidden_dim
-            node_mlp = NodeMLP(in_dim, out_dim)
-            conv = GINEConv(
-                nn=node_mlp,
-                edge_dim=bond_dim,
-                train_eps=True,
-            )
-            self.convs.append(conv)
-            self.bns.append(BatchNorm(out_dim))
+        readout_dim = hidden_dim * 2  # concat(mean, max)
 
-        self.dropout = nn.Dropout(dropout)
-
-        # ── Readout: mean + max concatenated ─────────────────────────────────
-        readout_dim = hidden_dim * 2      # concat(mean, max)
-
-        # ── Task heads ────────────────────────────────────────────────────────
         self.heads = nn.ModuleList([
             TaskHead(readout_dim, mlp_hidden, out_dim=1, dropout=dropout)
             for _ in range(n_tasks)
         ])
 
     def forward(self, batch):
-        x         = batch.x
-        edge_index = batch.edge_index
-        edge_attr  = batch.edge_attr
-        batch_vec  = batch.batch
+        # Pass through backbone
+        h = self.backbone(batch)
 
-        # ── Project atoms to hidden space ─────────────────────────────────────
-        h = self.input_proj(x)
+        # Readout: mean + max concatenated
+        h_mean = global_mean_pool(h, batch.batch)
+        h_max  = global_max_pool(h,  batch.batch)
+        z = torch.cat([h_mean, h_max], dim=-1)
 
-        # ── Message passing ───────────────────────────────────────────────────
-        for conv, bn in zip(self.convs, self.bns):
-            h_new = conv(h, edge_index, edge_attr)
-            h_new = bn(h_new)
-            h_new = F.relu(h_new)
-            h_new = self.dropout(h_new)
-            h = h + h_new              # residual connection
-
-        # ── Readout ───────────────────────────────────────────────────────────
-        h_mean = global_mean_pool(h, batch_vec)  # [B, hidden_dim]
-        h_max  = global_max_pool(h,  batch_vec)  # [B, hidden_dim]
-        z = torch.cat([h_mean, h_max], dim=-1)   # [B, 2*hidden_dim]
-
-        # ── Task predictions ──────────────────────────────────────────────────
+        # Task predictions
         preds = torch.stack([head(z) for head in self.heads], dim=1)  # [B, n_tasks]
         return preds
 
@@ -398,6 +500,7 @@ def main():
 
     # ── Build model ───────────────────────────────────────────────────────────
     model = DrugGNN(
+        model_type = CFG["model_type"],
         atom_dim   = CFG["atom_dim"],
         bond_dim   = CFG["bond_dim"],
         hidden_dim = CFG["hidden_dim"],
@@ -430,9 +533,10 @@ def main():
     mlflow.set_tracking_uri(str(OUT_DIR / "mlruns"))
     mlflow.set_experiment("pfa_drug_discovery")
 
-    with mlflow.start_run(run_name="GINE_multitask") as run:
+    with mlflow.start_run(run_name=f"{CFG['model_type'].upper()}_multitask") as run:
         # Log hyperparameters
         mlflow.log_params({
+            "model_type" : CFG["model_type"],
             "hidden_dim" : CFG["hidden_dim"],
             "n_layers"   : CFG["n_layers"],
             "dropout"    : CFG["dropout"],
