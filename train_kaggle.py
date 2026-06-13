@@ -555,14 +555,8 @@ def main():
         lr           = CFG["lr"],
         weight_decay = CFG["weight_decay"],
     )
-    # ── Optimizer & Scheduler ─────────────────────────────────────────────────
-    optimizer = AdamW(
-        model.parameters(),
-        lr           = CFG["lr"],
-        weight_decay = CFG["weight_decay"],
-    )
     scheduler = ReduceLROnPlateau(
-        optimizer, mode="min", factor=0.5, patience=4, min_lr=1e-6, verbose=True
+        optimizer, mode="min", factor=0.5, patience=4, min_lr=1e-6
     )
 
     best_val_loss = float("inf")
