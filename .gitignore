@@ -9,11 +9,21 @@ wheels/
 # Virtual environments
 .venv
 
-# LaTeX temp files
+# LaTeX temp and report files
 *.aux
 *.log
 *.out
 *.toc
+*.lof
+*.lot
+*.bbl
+*.blg
+*.pdf
+*.tex
+*.cls
+logos/
+refs.bib
+Rapport_ENSIAS___Template_PFA__1_/
 /preprocessed
 /pfa_model
 mlflow.db
