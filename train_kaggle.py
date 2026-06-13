@@ -61,7 +61,7 @@ except Exception as e:
 # ── 3. Config ─────────────────────────────────────────────────────────────────
 CFG = {
     # Paths (Kaggle input)
-    "data_dir"     : "/kaggle/input/pfa-drug-preprocessed/preprocessed",
+    "data_dir"     : "/kaggle/input/datasets/mohamedachakouri/preprocessed-pfa-data",
     "output_dir"   : "/kaggle/working",
 
     # Architecture selection
@@ -115,7 +115,19 @@ OUT_DIR  = Path(CFG["output_dir"])
 
 def get_dataloaders(cfg):
     data_dir = Path(cfg["data_dir"])
-    print("\nLoading preprocessed graphs …")
+    if not data_dir.exists():
+        alternative_paths = [
+            Path("/kaggle/input/preprocessed_pfa-data"),
+            Path("/kaggle/input/preprocessed-pfa-data"),
+            Path("preprocessed"),
+        ]
+        for alt in alternative_paths:
+            if alt.exists():
+                print(f"data_dir '{data_dir}' not found. Using alternative: '{alt}'")
+                data_dir = alt
+                break
+    
+    print(f"\nLoading preprocessed graphs from {data_dir} …")
     t0 = time.time()
     train_graphs = torch.load(data_dir / "train_graphs.pt", weights_only=False)
     valid_graphs = torch.load(data_dir / "valid_graphs.pt", weights_only=False)
