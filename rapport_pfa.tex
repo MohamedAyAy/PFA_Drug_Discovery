@@ -295,7 +295,7 @@ Large preprocessed datasets (\texttt{train\_graphs.pt}, \texttt{valid\_graphs.pt
 \subsection{Decoupled Experiment Tracking Workflow}
 To avoid running unstable external connection calls inside Kaggle containers, we implement an offline-training, local-tracking scheme:
 \begin{enumerate}
-    \item \textbf{Offline Execution:} The training script runs on Kaggle and outputs two files: the weights of the best checkpoint (\texttt{best\_model.pth}) and a unified experiment JSON (\texttt{training\_results.json}) containing configuration parameters, epoch logs, and test results.
+    \item \textbf{Offline Execution:} The training script runs on Kaggle and outputs two files: the weights of the best checkpoint (\texttt{\{model\_type\}\_best\_model.pth}) and a unified experiment JSON (\texttt{\{model\_type\}\_training\_results.json}) containing configuration parameters, epoch logs, and test results.
     \item \textbf{Local Registry Upload:} Once these files are downloaded to the developer's laptop, a local script, \texttt{log\_local\_mlflow.py}, is run. This script parses the JSON and logs the run metadata, parameters, training curves, and model weights to a local MLflow Tracking Server.
 \end{enumerate}
 
