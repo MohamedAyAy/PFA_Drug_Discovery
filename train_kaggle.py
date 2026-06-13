@@ -49,16 +49,34 @@ print(f"GPU count     : {torch.cuda.device_count()}")
 for i in range(torch.cuda.device_count()):
     print(f"  GPU {i}: {torch.cuda.get_device_name(i)}")
 
-# ── 2. Load DVC / local params.yaml ───────────────────────────────────────────
+# ── 2. Kaggle Cell Hyperparameters Override ───────────────────────────────────
+# If running on Kaggle, edit these values directly in your notebook cell:
+KAGGLE_HYPERPARAMS = {
+    "model_type"   : "gine",         # Options: "gcn", "gine", or "dmpnn"
+    "hidden_dim"   : 256,
+    "n_layers"     : 4,
+    "dropout"      : 0.20,
+    "mlp_hidden"   : 256,
+    "batch_size"   : 128,
+    "epochs"       : 60,
+    "lr"           : 3e-4,
+    "weight_decay" : 1e-5,
+    "patience"     : 10,
+    "grad_clip"    : 1.0,
+    "reg_weight"   : 1.0,
+    "clf_weight"   : 1.0,
+}
+
+# ── 3. Load DVC / local params.yaml ───────────────────────────────────────────
 try:
     with open("params.yaml", "r") as f:
         local_params = yaml.safe_load(f)
     print("Successfully loaded configuration from params.yaml")
 except Exception as e:
-    print(f"No params.yaml found or error reading it ({e}). Using default configs.")
-    local_params = {}
+    print("params.yaml not found. Using Kaggle cell overrides (KAGGLE_HYPERPARAMS).")
+    local_params = KAGGLE_HYPERPARAMS
 
-# ── 3. Config ─────────────────────────────────────────────────────────────────
+# ── 4. Config ─────────────────────────────────────────────────────────────────
 CFG = {
     # Paths (Kaggle input)
     "data_dir"     : "/kaggle/input/datasets/mohamedachakouri/preprocessed-pfa-data",
