@@ -8,8 +8,18 @@ Usage:
 import argparse
 import json
 import os
+import sys
 from pathlib import Path
 import torch
+
+# Add project root to python path to import train_kaggle
+ROOT_DIR = Path(__file__).resolve().parents[1]
+sys.path.append(str(ROOT_DIR))
+
+try:
+    from train_kaggle import DrugGNN, CFG
+except ImportError as e:
+    print(f"Warning: Could not import train_kaggle module. Details: {e}")
 
 def main():
     parser = argparse.ArgumentParser(description="Log offline Kaggle results to local MLflow.")
@@ -89,6 +99,31 @@ def main():
     test_metrics = results.get("test_metrics", {})
     best_epoch = results.get("best_epoch", 0)
 
+    # Initialize model architecture and load weights for MLflow model registration
+    model_type = config.get("model_type", "gine").lower()
+    print(f"\nReconstructing {model_type.upper()} model for MLflow Model Registry...")
+    try:
+        model = DrugGNN(
+            model_type=model_type,
+            atom_dim=config.get("atom_dim", CFG["atom_dim"]),
+            bond_dim=config.get("bond_dim", CFG["bond_dim"]),
+            hidden_dim=config.get("hidden_dim", CFG["hidden_dim"]),
+            n_layers=config.get("n_layers", CFG["n_layers"]),
+            n_tasks=config.get("n_tasks", CFG["n_tasks"]),
+            dropout=config.get("dropout", CFG["dropout"]),
+            mlp_hidden=config.get("mlp_hidden", CFG["mlp_hidden"])
+        )
+        state = torch.load(model_path, map_location="cpu", weights_only=False)
+        state_dict = state.get("model_state", state) if isinstance(state, dict) else state
+        clean_state_dict = {k[7:] if k.startswith("module.") else k: v for k, v in state_dict.items()}
+        model.load_state_dict(clean_state_dict)
+        model.eval()
+        has_loaded_model = True
+        print("Model weights successfully loaded.")
+    except Exception as e:
+        print(f"Warning: Could not reconstruct model for logging. Details: {e}")
+        has_loaded_model = False
+
     # Initialize local MLflow with SQLite backend store (to avoid FileStore deprecation errors)
     mlflow.set_tracking_uri("sqlite:///mlflow.db")
     mlflow.set_experiment(args.experiment)
@@ -118,8 +153,24 @@ def main():
 
         # 4. Log local artifacts (model weights and results JSON)
         mlflow.log_artifact(str(results_path))
-        mlflow.log_artifact(str(model_path))
-        print("Logged model weights and training_results.json as artifacts.")
+        if has_loaded_model:
+            registered_name = f"DrugGNN_{model_type.upper()}"
+            print(f"Logging model artifact and registering as '{registered_name}' in Model Registry...")
+            try:
+                import mlflow.pytorch
+                mlflow.pytorch.log_model(
+                    pytorch_model=model,
+                    artifact_path="model",
+                    registered_model_name=registered_name
+                )
+                print(f"✅ Logged and registered model in MLflow Model Registry.")
+            except Exception as e:
+                print(f"Warning: Failed to register model in MLflow Model Registry. Details: {e}")
+                # Fallback to file logging if API fails
+                mlflow.log_artifact(str(model_path))
+        else:
+            mlflow.log_artifact(str(model_path))
+            print("Logged raw checkpoint file as generic artifact.")
 
         print(f"\n✅ Logging complete! Local MLflow Run ID: {run.info.run_id}")
         print(f"Launch the MLflow dashboard locally with: mlflow ui --backend-store-uri sqlite:///mlflow.db")
