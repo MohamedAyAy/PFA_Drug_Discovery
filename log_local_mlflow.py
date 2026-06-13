@@ -89,8 +89,8 @@ def main():
     test_metrics = results.get("test_metrics", {})
     best_epoch = results.get("best_epoch", 0)
 
-    # Initialize local MLflow
-    mlflow.set_tracking_uri("mlruns")
+    # Initialize local MLflow with SQLite backend store (to avoid FileStore deprecation errors)
+    mlflow.set_tracking_uri("sqlite:///mlflow.db")
     mlflow.set_experiment(args.experiment)
 
     run_name = f"{config.get('model_type', 'GNN').upper()}_offline_kaggle"
@@ -122,7 +122,7 @@ def main():
         print("Logged model weights and training_results.json as artifacts.")
 
         print(f"\n✅ Logging complete! Local MLflow Run ID: {run.info.run_id}")
-        print(f"Launch the MLflow dashboard locally with: mlflow ui")
+        print(f"Launch the MLflow dashboard locally with: mlflow ui --backend-store-uri sqlite:///mlflow.db")
 
 if __name__ == "__main__":
     main()
