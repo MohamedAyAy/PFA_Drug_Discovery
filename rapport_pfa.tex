@@ -279,10 +279,10 @@ To handle the highly sparse multi-task labels (where missing biological assay re
 \end{equation}
 Where $m_t \in \{0, 1\}$ is a binary mask denoting target label availability for task $t$, and $w_{\text{reg}, t}, w_{\text{clf}, t}$ are loss weighting coefficients.
 
-\subsection{Training Environment: Kaggle Dual T4 GPUs}
-Given the scale of the preprocessed dataset, model training takes place on the Kaggle platform utilizing dual NVIDIA T4 GPUs:
+\subsection{Training Environment: Kaggle T4 GPU Accelerator}
+Given the scale of the preprocessed dataset, model training is executed on the Kaggle platform utilizing a dedicated NVIDIA T4 GPU:
 \begin{itemize}
-    \item \textbf{DataParallel Execution:} The model is automatically wrapped in \texttt{nn.DataParallel} to scale training seamlessly across both GPUs, optimizing memory utilization.
+    \item \textbf{Single-GPU Optimization:} While Kaggle offers dual T4 instances, standard PyTorch \texttt{nn.DataParallel} is incompatible with PyTorch Geometric's \texttt{Batch} objects. Standard parallel wrappers blindly split tensors along the first dimension, decoupling node features from edge indexes and causing device mismatches. We execute training on a single GPU (which easily fits the entire model and training batches in VRAM) to guarantee memory stability and maximum runtime throughput without multi-GPU communication overhead.
     \item \textbf{Optimization:} AdamW optimizer with \texttt{ReduceLROnPlateau} scheduler monitoring the composite validation loss (val\_RMSE - val\_AUC).
 \end{itemize}
 
