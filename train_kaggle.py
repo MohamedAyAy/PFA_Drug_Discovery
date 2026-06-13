@@ -8,7 +8,7 @@
 # ── 0. Install missing packages ───────────────────────────────────────────────
 import subprocess, sys
 
-for pkg in ["torch-geometric", "mlflow", "pyyaml"]:
+for pkg in ["torch-geometric", "pyyaml"]:
     subprocess.run([sys.executable, "-m", "pip", "install", pkg, "-q"],
                    capture_output=True)
 
@@ -39,7 +39,6 @@ except ImportError:
     from torch_scatter import scatter
 
 from sklearn.metrics import roc_auc_score, mean_squared_error
-import mlflow
 
 warnings.filterwarnings("ignore")
 print(f"PyTorch       : {torch.__version__}")
@@ -556,142 +555,124 @@ def main():
         lr           = CFG["lr"],
         weight_decay = CFG["weight_decay"],
     )
+    # ── Optimizer & Scheduler ─────────────────────────────────────────────────
+    optimizer = AdamW(
+        model.parameters(),
+        lr           = CFG["lr"],
+        weight_decay = CFG["weight_decay"],
+    )
     scheduler = ReduceLROnPlateau(
         optimizer, mode="min", factor=0.5, patience=4, min_lr=1e-6, verbose=True
     )
 
-    # ── MLflow experiment tracking ────────────────────────────────────────────
-    mlflow.set_tracking_uri(str(OUT_DIR / "mlruns"))
-    mlflow.set_experiment("pfa_drug_discovery")
+    best_val_loss = float("inf")
+    patience_ctr  = 0
+    history       = []
 
-    with mlflow.start_run(run_name=f"{CFG['model_type'].upper()}_multitask") as run:
-        # Log hyperparameters
-        mlflow.log_params({
-            "model_type" : CFG["model_type"],
-            "hidden_dim" : CFG["hidden_dim"],
-            "n_layers"   : CFG["n_layers"],
-            "dropout"    : CFG["dropout"],
-            "batch_size" : CFG["batch_size"],
-            "lr"         : CFG["lr"],
-            "weight_decay": CFG["weight_decay"],
-            "epochs"     : CFG["epochs"],
-        })
+    print(f"\nStarting training run for {CFG['model_type'].upper()} backbone...")
+    print("-"*65)
 
-        print(f"\nMLflow run id: {run.info.run_id}")
-        print("-"*65)
+    for epoch in range(1, CFG["epochs"] + 1):
+        t_start = time.time()
 
-        best_val_loss = float("inf")
-        patience_ctr  = 0
-        history       = []
+        # Train
+        train_loss = train_one_epoch(
+            model, train_loader, optimizer, DEVICE, REG_IDX, CLF_IDX, CFG["grad_clip"]
+        )
 
-        for epoch in range(1, CFG["epochs"] + 1):
-            t_start = time.time()
-
-            # Train
-            train_loss = train_one_epoch(
-                model, train_loader, optimizer, DEVICE, REG_IDX, CLF_IDX, CFG["grad_clip"]
-            )
-
-            # Validate
-            val_metrics = evaluate(
-                model, val_loader, DEVICE, REG_IDX, CLF_IDX,
-                CFG["task_names"], CFG["scaler_stats"]
-            )
-            # Use a composite val loss for scheduler / early stop
-            # lower RMSE + higher AUC → better → encode as single minimisation target
-            composite_val = val_metrics["mean_rmse"] - val_metrics["mean_auc"]
-
-            scheduler.step(composite_val)
-
-            elapsed = time.time() - t_start
-
-            # Logging
-            log = {
-                "epoch"      : epoch,
-                "train_loss" : round(train_loss, 5),
-                "val_auc"    : val_metrics["mean_auc"],
-                "val_rmse"   : val_metrics["mean_rmse"],
-                "lr"         : optimizer.param_groups[0]["lr"],
-            }
-            log.update({f"val_{k}": v for k, v in val_metrics.items()
-                        if k not in ("mean_auc", "mean_rmse")})
-            history.append(log)
-
-            mlflow.log_metrics(
-                {k: v for k, v in log.items() if isinstance(v, (int, float))},
-                step=epoch
-            )
-
-            print(f"Ep {epoch:03d}/{CFG['epochs']:03d} | "
-                  f"Loss {train_loss:.4f} | "
-                  f"AUC {val_metrics['mean_auc']:.4f} | "
-                  f"RMSE {val_metrics['mean_rmse']:.4f} | "
-                  f"{elapsed:.1f}s")
-
-            # ── Checkpoint ────────────────────────────────────────────────────
-            if composite_val < best_val_loss:
-                best_val_loss = composite_val
-                patience_ctr  = 0
-                ckpt_path = OUT_DIR / "best_model.pth"
-                torch.save({
-                    "epoch"     : epoch,
-                    "model_state": (model.module.state_dict()
-                                    if isinstance(model, nn.DataParallel)
-                                    else model.state_dict()),
-                    "optimizer" : optimizer.state_dict(),
-                    "metrics"   : val_metrics,
-                    "cfg"       : CFG,
-                }, ckpt_path)
-                print(f"         ✅ Saved best checkpoint  (val_composite={best_val_loss:.4f})")
-            else:
-                patience_ctr += 1
-                if patience_ctr >= CFG["patience"]:
-                    print(f"\nEarly stopping triggered after {epoch} epochs.")
-                    break
-
-        # ── Final test evaluation ─────────────────────────────────────────────
-        print("\n" + "="*65)
-        print(" Final Test Evaluation")
-        print("="*65)
-
-        # Load best weights
-        best_state = torch.load(OUT_DIR / "best_model.pth", weights_only=False)
-        core_model = model.module if isinstance(model, nn.DataParallel) else model
-        core_model.load_state_dict(best_state["model_state"])
-
-        test_metrics = evaluate(
-            model, test_loader, DEVICE, REG_IDX, CLF_IDX,
+        # Validate
+        val_metrics = evaluate(
+            model, val_loader, DEVICE, REG_IDX, CLF_IDX,
             CFG["task_names"], CFG["scaler_stats"]
         )
+        # Use a composite val loss for scheduler / early stop
+        # lower RMSE + higher AUC → better → encode as single minimisation target
+        composite_val = val_metrics["mean_rmse"] - val_metrics["mean_auc"]
 
-        print(f"\n{'Task':<30} {'Metric':<10} {'Value'}")
-        print("-"*50)
-        for task in CFG["clf_tasks"]:
-            val_ = test_metrics.get(task, "N/A")
-            print(f"  {task:<28} {'ROC-AUC':<10} {val_}")
-        for task in CFG["reg_tasks"]:
-            val_ = test_metrics.get(task, "N/A")
-            print(f"  {task:<28} {'RMSE':<10} {val_}")
-        print("-"*50)
-        print(f"  {'Mean AUC':<28} {'':10} {test_metrics['mean_auc']}")
-        print(f"  {'Mean RMSE':<28} {'':10} {test_metrics['mean_rmse']}")
+        scheduler.step(composite_val)
 
-        mlflow.log_metrics(
-            {f"test_{k}": v for k, v in test_metrics.items()},
-            step=best_state["epoch"]
-        )
+        elapsed = time.time() - t_start
 
-        # ── Save training history ─────────────────────────────────────────────
-        history_path = OUT_DIR / "training_history.json"
-        with open(history_path, "w") as f:
-            json.dump(history, f, indent=2)
-        mlflow.log_artifact(str(history_path))
-        mlflow.log_artifact(str(OUT_DIR / "best_model.pth"))
+        # Logging
+        log = {
+            "epoch"      : epoch,
+            "train_loss" : round(train_loss, 5),
+            "val_auc"    : val_metrics["mean_auc"],
+            "val_rmse"   : val_metrics["mean_rmse"],
+            "lr"         : optimizer.param_groups[0]["lr"],
+        }
+        log.update({f"val_{k}": v for k, v in val_metrics.items()
+                    if k not in ("mean_auc", "mean_rmse")})
+        history.append(log)
 
-        print(f"\n📁 Artifacts saved to: {OUT_DIR}")
-        print(f"   best_model.pth       → download and place in preprocessed/")
-        print(f"   training_history.json → metrics per epoch")
-        print(f"   mlruns/              → MLflow experiment data")
+        print(f"Ep {epoch:03d}/{CFG['epochs']:03d} | "
+              f"Loss {train_loss:.4f} | "
+              f"AUC {val_metrics['mean_auc']:.4f} | "
+              f"RMSE {val_metrics['mean_rmse']:.4f} | "
+              f"{elapsed:.1f}s")
+
+        # ── Checkpoint ────────────────────────────────────────────────────
+        if composite_val < best_val_loss:
+            best_val_loss = composite_val
+            patience_ctr  = 0
+            ckpt_path = OUT_DIR / "best_model.pth"
+            torch.save({
+                "epoch"     : epoch,
+                "model_state": (model.module.state_dict()
+                                if isinstance(model, nn.DataParallel)
+                                else model.state_dict()),
+                "optimizer" : optimizer.state_dict(),
+                "metrics"   : val_metrics,
+                "cfg"       : CFG,
+            }, ckpt_path)
+            print(f"         ✅ Saved best checkpoint  (val_composite={best_val_loss:.4f})")
+        else:
+            patience_ctr += 1
+            if patience_ctr >= CFG["patience"]:
+                print(f"\nEarly stopping triggered after {epoch} epochs.")
+                break
+
+    # ── Final test evaluation ─────────────────────────────────────────────
+    print("\n" + "="*65)
+    print(" Final Test Evaluation")
+    print("="*65)
+
+    # Load best weights
+    best_state = torch.load(OUT_DIR / "best_model.pth", weights_only=False)
+    core_model = model.module if isinstance(model, nn.DataParallel) else model
+    core_model.load_state_dict(best_state["model_state"])
+
+    test_metrics = evaluate(
+        model, test_loader, DEVICE, REG_IDX, CLF_IDX,
+        CFG["task_names"], CFG["scaler_stats"]
+    )
+
+    print(f"\n{'Task':<30} {'Metric':<10} {'Value'}")
+    print("-"*50)
+    for task in CFG["clf_tasks"]:
+        val_ = test_metrics.get(task, "N/A")
+        print(f"  {task:<28} {'ROC-AUC':<10} {val_}")
+    for task in CFG["reg_tasks"]:
+        val_ = test_metrics.get(task, "N/A")
+        print(f"  {task:<28} {'RMSE':<10} {val_}")
+    print("-"*50)
+    print(f"  {'Mean AUC':<28} {'':10} {test_metrics['mean_auc']}")
+    print(f"  {'Mean RMSE':<28} {'':10} {test_metrics['mean_rmse']}")
+
+    # ── Save unified training results JSON ────────────────────────────────
+    results_path = OUT_DIR / "training_results.json"
+    results = {
+        "config": {k: v for k, v in CFG.items() if k not in ("scaler_stats", "task_names")},
+        "best_epoch": best_state["epoch"],
+        "history": history,
+        "test_metrics": test_metrics
+    }
+    with open(results_path, "w") as f:
+        json.dump(results, f, indent=2)
+
+    print(f"\n📁 Artifacts saved to: {OUT_DIR}")
+    print(f"   best_model.pth        → download and place in pfa_model/")
+    print(f"   training_results.json → contains hyperparameters, history, and test metrics")
 
 
 if __name__ == "__main__":
