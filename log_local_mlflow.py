@@ -29,30 +29,56 @@ def main():
         print("Please run: uv pip install mlflow")
         return
 
-    # Check file existence
+    # Check file existence and attempt smart prefix auto-discovery
+    pfa_model_dir = Path("pfa_model")
     results_path = Path(args.results)
     model_path = Path(args.model)
 
+    # 1. Resolve results path
     if not results_path.exists():
-        # Try finding in pfa_model folder since that is where DVC keeps it
-        fallback = Path("pfa_model") / results_path.name
-        if fallback.exists():
-            results_path = fallback
+        # Search pfa_model for *_training_results.json or training_results.json
+        candidate_results = sorted(
+            list(pfa_model_dir.glob("*_training_results.json")) +
+            list(pfa_model_dir.glob("training_results.json")),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True
+        )
+        if candidate_results:
+            results_path = candidate_results[0]
+            print(f"Auto-discovered results file: {results_path}")
         else:
             raise FileNotFoundError(f"Could not find results file: {args.results}")
 
+    # 2. Resolve model path
     if not model_path.exists():
-        fallback = Path("pfa_model") / "best_model.pth"
-        if fallback.exists():
-            model_path = fallback
-        else:
-            # Check if there is another .pt file in pfa_model
-            pt_files = list(Path("pfa_model").glob("*.pt")) + list(Path("pfa_model").glob("*.pth"))
-            if pt_files:
-                model_path = pt_files[0]
-                print(f"Model file {args.model} not found. Using fallback: {model_path}")
+        # If results file is e.g. gine_training_results.json, try finding gine_best_model.pth or gine_best_model.pt
+        prefix = results_path.name.replace("_training_results.json", "")
+        if prefix and prefix != "training_results":
+            candidates = list(pfa_model_dir.glob(f"{prefix}_best_model.pth")) + \
+                         list(pfa_model_dir.glob(f"{prefix}_best_model.pt"))
+            if candidates:
+                model_path = candidates[0]
+                print(f"Prefix-matched model weights: {model_path}")
+        
+        # If still not resolved, look for generic best_model.pth/pt
+        if not model_path.exists() or not model_path.is_file():
+            candidates = list(pfa_model_dir.glob("best_model.pth")) + \
+                         list(pfa_model_dir.glob("best_model.pt")) + \
+                         list(pfa_model_dir.glob("*_best_model.pth")) + \
+                         list(pfa_model_dir.glob("*_best_model.pt"))
+            if candidates:
+                # Pick the most recently modified one
+                candidates = sorted(candidates, key=lambda p: p.stat().st_mtime, reverse=True)
+                model_path = candidates[0]
+                print(f"Auto-discovered model weights: {model_path}")
             else:
-                raise FileNotFoundError(f"Could not find model weights file: {args.model}")
+                # Check for any .pt or .pth
+                all_weights = list(pfa_model_dir.glob("*.pt")) + list(pfa_model_dir.glob("*.pth"))
+                if all_weights:
+                    model_path = all_weights[0]
+                    print(f"Model file not found. Using fallback: {model_path}")
+                else:
+                    raise FileNotFoundError(f"Could not find model weights file in {pfa_model_dir}")
 
     # Load results
     with open(results_path, "r") as f:

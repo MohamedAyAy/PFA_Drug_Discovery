@@ -543,11 +543,8 @@ def main():
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"\nModel parameters : {n_params:,}")
 
-    # ── Multi-GPU: DataParallel for T4 x2 ────────────────────────────────────
+    # ── GPU/CPU Placement ─────────────────────────────────────────────────────
     model = model.to(DEVICE)
-    if torch.cuda.device_count() > 1:
-        print(f"Using DataParallel across {torch.cuda.device_count()} GPUs")
-        model = nn.DataParallel(model)
 
     # ── Optimizer & Scheduler ─────────────────────────────────────────────────
     optimizer = AdamW(
@@ -609,7 +606,8 @@ def main():
         if composite_val < best_val_loss:
             best_val_loss = composite_val
             patience_ctr  = 0
-            ckpt_path = OUT_DIR / "best_model.pth"
+            model_name = CFG.get("model_type", "gnn").lower()
+            ckpt_path = OUT_DIR / f"{model_name}_best_model.pth"
             torch.save({
                 "epoch"     : epoch,
                 "model_state": (model.module.state_dict()
@@ -632,7 +630,8 @@ def main():
     print("="*65)
 
     # Load best weights
-    best_state = torch.load(OUT_DIR / "best_model.pth", weights_only=False)
+    model_name = CFG.get("model_type", "gnn").lower()
+    best_state = torch.load(OUT_DIR / f"{model_name}_best_model.pth", weights_only=False)
     core_model = model.module if isinstance(model, nn.DataParallel) else model
     core_model.load_state_dict(best_state["model_state"])
 
@@ -654,7 +653,7 @@ def main():
     print(f"  {'Mean RMSE':<28} {'':10} {test_metrics['mean_rmse']}")
 
     # ── Save unified training results JSON ────────────────────────────────
-    results_path = OUT_DIR / "training_results.json"
+    results_path = OUT_DIR / f"{model_name}_training_results.json"
     results = {
         "config": {k: v for k, v in CFG.items() if k not in ("scaler_stats", "task_names")},
         "best_epoch": best_state["epoch"],
@@ -665,8 +664,8 @@ def main():
         json.dump(results, f, indent=2)
 
     print(f"\n📁 Artifacts saved to: {OUT_DIR}")
-    print(f"   best_model.pth        → download and place in pfa_model/")
-    print(f"   training_results.json → contains hyperparameters, history, and test metrics")
+    print(f"   {model_name}_best_model.pth        → download and place in pfa_model/")
+    print(f"   {model_name}_training_results.json → contains hyperparameters, history, and test metrics")
 
 
 if __name__ == "__main__":
