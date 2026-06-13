@@ -236,81 +236,86 @@ The resulting partition sizes are:
 
 \section{Phase 3: Proposed Architecture and Training Strategy}
 
-\subsection{Graph Neural Network Backbone}
-We propose utilizing a Directed Message Passing Neural Network (D-MPNN) combined with a Graph Convolutional Network (GCN) paradigm. The architecture relies on the principle of message passing, where node features are iteratively updated by aggregating information from their local topological neighborhood.
+\subsection{Graph Neural Network Backbones}
+To identify the optimal predictive model for ADMET property mapping, we implement three distinct Graph Neural Network (GNN) paradigms, allowing dynamic selection at runtime via the \texttt{params.yaml} configuration:
 
-The layer-wise update rule for a standard GCN can be denoted as:
+\subsubsection{Graph Convolutional Network (GCN)}
+A traditional node-centric GCN aggregates neighborhood features using normalized degree scaling. The layer-wise update rule is:
 \begin{equation}
     H^{(l+1)} = \sigma \left( \tilde{D}^{-\frac{1}{2}} \tilde{A} \tilde{D}^{-\frac{1}{2}} H^{(l)} W^{(l)} \right)
 \end{equation}
-Where $\tilde{A}$ is the adjacency matrix with added self-loops, $\tilde{D}$ is the degree matrix, $H^{(l)}$ is the hidden state at layer $l$, $W^{(l)}$ represents the trainable weights, and $\sigma$ is a non-linear activation function (e.g., ReLU).
+Where $\tilde{A} = A + I_N$ is the adjacency matrix with added self-loops, $\tilde{D}$ is the diagonal degree matrix of $\tilde{A}$, $H^{(l)}$ is the node feature matrix at layer $l$, $W^{(l)}$ is the trainable weight matrix, and $\sigma$ represents a non-linear activation (e.g., ReLU). GCN acts as a lightweight, computationally efficient baseline.
 
-For D-MPNNs, messages $m_{vw}$ are passed along directed edges (bonds), which has proven empirically superior for molecular properties as it intuitively captures the directional flow of atomic valence interactions:
+\subsubsection{Graph Isomorphism Network with Edge Features (GINE)}
+To incorporate the 12-dimensional covalent bond feature vectors ($e_{vw}$), we utilize GINEConv, which extends the maximally isomorphic GIN. If node features and edge features have different dimensions, a linear projection layers is applied:
 \begin{equation}
-    h_v^{(l+1)} = \text{Update}\left( h_v^{(l)}, \sum_{w \in \mathcal{N}(v)} \text{Message}(h_v^{(l)}, h_w^{(l)}, e_{vw}) \right)
+    h_v^{(l+1)} = \text{MLP}^{(l)} \left( (1 + \epsilon^{(l)}) h_v^{(l)} + \sum_{w \in \mathcal{N}(v)} \text{ReLU}\left( h_w^{(l)} + W_e^{(l)} e_{vw} \right) \right)
+\end{equation}
+Where $W_e^{(l)}$ is a trainable edge projection matrix mapping bond features to match the hidden node dimension, and $\epsilon$ is a learnable or fixed scalar.
+
+\subsubsection{Directed Message Passing Neural Network (D-MPNN)}
+To prevent feedback loops during message propagation (where a message from node $u$ to $v$ immediately returns to $u$), we implement a directed edge-centric message passing scheme (similar to Chemprop). The messages are associated with directed bonds $e = (u, v)$ rather than nodes:
+\begin{equation}
+    h_e^{(t)} = \sigma \left( U_0 x_u + W_0 e_{uv} + \sum_{e' \in E_{\text{in}}(u) \setminus \{(v, u)\}} h_{e'}^{(t-1)} \right)
+\end{equation}
+To implement this efficiently in PyTorch Geometric without expensive indexing operations, we exploit the structure of symmetric edge lists where the reverse of edge $e$ is located at the bitwise XOR position $e \oplus 1$ (i.e. \texttt{e \^{} 1}). The incoming message propagation is vectorized as:
+\begin{equation}
+    m_e^{(t)} = \left( \sum_{e' \in E_{\text{in}}(\text{source}(e))} h_{e'}^{(t-1)} \right) - h_{e \oplus 1}^{(t-1)}
+\end{equation}
+After $T$ steps, edge representations are aggregated back into node features:
+\begin{equation}
+    h_v = \sigma \left( W_n x_v + \sum_{e \in E_{\text{in}}(v)} h_e^{(T)} \right)
 \end{equation}
 
 \subsection{Multi-Task Readout and Masked Loss Formulation}
-After $K$ message-passing steps, a global pooling mechanism (Readout) aggregates the node embeddings into a fixed-size vector representing the entire molecule:
+After $T$ message-passing steps, a global pooling layer aggregates individual node embeddings into a fixed-size molecular representation:
 \begin{equation}
-    z_G = \text{Readout}\left( \{ h_v^{(K)} \mid v \in G \} \right)
+    z_G = \text{MeanPool}\left( \{ h_v^{(T)} \mid v \in G \} \right) + \text{MaxPool}\left( \{ h_v^{(T)} \mid v \in G \} \right)
 \end{equation}
-We will utilize an Attention-based or Sum readout strategy. This global representation $z_G$ is then passed into 11 parallel Multilayer Perceptrons (MLPs), representing the 11 task heads.
-
-Because the label matrix contains missing values (represented as NaNs in preprocessing), a Masked Loss formulation is mandatory. The total loss for molecule $i$ is:
+This global embedding $z_G$ is subsequently forwarded through 11 independent linear heads corresponding to the 11 tasks. 
+To handle the highly sparse multi-task labels (where missing biological assay results are represented as NaNs), we formulate a Masked Loss:
 \begin{equation}
-    \mathcal{L}_i = \sum_{t \in \text{Tasks}} m_{i,t} \cdot \mathcal{L}_{\text{task}}( \hat{y}_{i,t}, y_{i,t} )
+    \mathcal{L}_{\text{total}} = \frac{1}{\sum_t m_t} \sum_{t \in \text{Tasks}} m_t \cdot \left[ w_{\text{reg}, t} \cdot \text{MSE}(\hat{y}_t, y_t) + w_{\text{clf}, t} \cdot \text{BCEWithLogits}(\hat{y}_t, y_t) \right]
 \end{equation}
-Where $m_{i,t} \in \{0, 1\}$ is the boolean mask indicator extracted during the graph construction phase, effectively ignoring gradients for tasks where the molecule has no ground truth label. $\mathcal{L}_{\text{task}}$ represents Binary Cross Entropy (BCE) for classification and Mean Squared Error (MSE) for regression.
+Where $m_t \in \{0, 1\}$ is a binary mask denoting target label availability for task $t$, and $w_{\text{reg}, t}, w_{\text{clf}, t}$ are loss weighting coefficients.
 
 \subsection{Training Environment: Kaggle Dual T4 GPUs}
-Given the heavy computational requirements of processing over 37,000 graphs with dense 50-dimensional features, model training will be executed on the Kaggle platform utilizing dual NVIDIA T4 GPUs. 
+Given the scale of the preprocessed dataset, model training takes place on the Kaggle platform utilizing dual NVIDIA T4 GPUs:
 \begin{itemize}
-    \item \textbf{Batching:} \texttt{torch\_geometric.loader.DataLoader} grouping disjoint subgraphs. Batch size set to 64--128, optimized for T4 VRAM.
-    \item \textbf{Optimizer:} AdamW with weight decay to prevent overfitting.
-    \item \textbf{Scheduler:} \texttt{ReduceLROnPlateau} tracking the composite validation loss.
-    \item \textbf{Artifact Migration:} Post-training, optimal model weights (\texttt{.pth}) and hyperparameter logs will be migrated to the local Ubuntu 24 workstation for deployment.
+    \item \textbf{DataParallel Execution:} The model is automatically wrapped in \texttt{nn.DataParallel} to scale training seamlessly across both GPUs, optimizing memory utilization.
+    \item \textbf{Optimization:} AdamW optimizer with \texttt{ReduceLROnPlateau} scheduler monitoring the composite validation loss (val\_RMSE - val\_AUC).
 \end{itemize}
 
 \section{Phase 4: MLOps Industrialization and CI/CD}
-Transitioning from experimental Jupyter notebooks to a robust production environment is the core philosophy of this PFA. A rigid MLOps framework ensures that iterative changes in model architecture or data pipelines are tracked, reproducible, and safely deployed.
+Transitioning the molecular graph pipeline from Jupyter notebooks to a robust production infrastructure is achieved using standard MLOps frameworks.
 
 \subsection{Data and Model Versioning with DVC}
-The preprocessed graph datasets (\texttt{train\_graphs.pt}, \texttt{valid\_graphs.pt}, \texttt{test\_graphs.pt}) constitute approximately 450 MB of binary data. Tracking these directly with Git violates repository limits and degrades performance. 
-\textbf{Data Version Control (DVC)} will be integrated to:
-\begin{itemize}
-    \item Version control the entire \texttt{preprocessed/} artifact directory.
-    \item Link binary data versions securely to specific Git commits via lightweight \texttt{.dvc} files.
-    \item Facilitate seamless synchronization of the exact dataset version required for a specific GNN architecture iteration.
-\end{itemize}
+Large preprocessed datasets (\texttt{train\_graphs.pt}, \texttt{valid\_graphs.pt}, \texttt{test\_graphs.pt}) totaling 450 MB are tracked using Data Version Control (DVC). Light weight metadata tracker files (\texttt{preprocessed.dvc} and \texttt{pfa\_model.dvc}) are checked into Git, keeping the codebase small and modular while linking specific dataset versions to the model code.
 
-\subsection{Experiment Tracking via MLflow}
-As training occurs dynamically on Kaggle and inference on the local Ubuntu machine, \textbf{MLflow} serves as the central orchestration hub bridging the two distinct environments.
-\begin{itemize}
-    \item \textbf{Experiment Tracking:} During Kaggle execution, critical metrics (Train/Val Loss, ROC-AUC, RMSE) and architecture hyperparameters (Number of GNN layers, hidden dimensions, learning rate) will be logged remotely to an MLflow Tracking Server.
-    \item \textbf{Model Registry:} The best-performing PyTorch models will be versioned and registered in MLflow. The local Ubuntu environment can subsequently pull the latest "Production" model directly via the MLflow API for local evaluation.
-\end{itemize}
+\subsection{Decoupled Experiment Tracking Workflow}
+To avoid running unstable external connection calls inside Kaggle containers, we implement an offline-training, local-tracking scheme:
+\begin{enumerate}
+    \item \textbf{Offline Execution:} The training script runs on Kaggle and outputs two files: the weights of the best checkpoint (\texttt{best\_model.pth}) and a unified experiment JSON (\texttt{training\_results.json}) containing configuration parameters, epoch logs, and test results.
+    \item \textbf{Local Registry Upload:} Once these files are downloaded to the developer's laptop, a local script, \texttt{log\_local\_mlflow.py}, is run. This script parses the JSON and logs the run metadata, parameters, training curves, and model weights to a local MLflow Tracking Server.
+\end{enumerate}
 
-\subsection{Continuous Integration and Code Quality (Pytest)}
-To guarantee software reliability---especially when refactoring complex PyG data loaders and custom message-passing loss functions---a comprehensive suite of unit tests will be developed using \textbf{Pytest}.
-The CI pipeline will continuously verify:
+\subsection{Continuous Integration and Unit Testing (Pytest)}
+To ensure software reliability, a test suite is established in \texttt{tests/test\_models.py}. Using synthetic graph batches, this suite tests:
 \begin{itemize}
-    \item The deterministic output of the SMILES standardization function.
-    \item The dimensional integrity of the graph tensors ($N \times 50$ for nodes, $2E \times 12$ for edges).
-    \item The accurate penalization dynamics of the masked loss function on synthetic batch data.
+    \item Successful construction and compilation of GCN, GINE, and D-MPNN architectures.
+    \item Validity of node/edge dimension projections and output dimension checks for the multi-task prediction heads.
 \end{itemize}
+This test suite can be run on CPU-only local environments using:
+\begin{lstlisting}[language=bash]
+PYTHONPATH=. pytest -v
+\end{lstlisting}
 
-\subsection{Deployment: Docker and CI/CD Pipeline}
-\begin{itemize}
-    \item \textbf{Dockerization:} The inference application---likely a FastAPI endpoint wrapping the PyTorch model---will be strictly containerized. This completely mitigates dependency conflicts, ensuring the required CUDA toolkits and PyTorch Geometric dependencies match perfectly between the host and container environments.
-    \item \textbf{CI/CD via GitHub Actions:} Every push to the main repository branch will trigger the automated Pytest suite. Upon successful execution, the Docker image is automatically rebuilt and can be deployed locally on the Ubuntu 24 machine, enabling immediate utilization of the latest model architecture.
-\end{itemize}
+\subsection{Containerization and Deployment}
+The inference pipeline is containerized using Docker, encapsulating CUDA toolkits, PyTorch, and PyTorch Geometric dependencies. A FastAPI wrapper is built around the loaded model weights, and CI/CD via GitHub Actions automatically builds the Docker image upon every code merge, pushing it to local development workstations for immediate usage.
 
 \section{Conclusion and Future Perspectives}
-This detailed report documents the successful formulation of a robust, multi-task framework for predicting ADMET properties using cutting-edge Graph Neural Networks. Phase 1 (EDA) confirmed the structural diversity and complex multi-task nature of the data, while Phase 2 resulted in the rigorous standardization and featurization of over 37,000 molecular graphs.
+This project successfully establishes a modular, production-grade GNN framework for multi-task ADMET prediction. By integrating GCN, GINE, and D-MPNN backbones with a masked loss, we handle sparse chemical assay data. 
 
-The mathematical formulation of the D-MPNN architecture in Phase 3 establishes a robust methodology for handling sparse data via masked losses, prepared for large-scale GPU training. Finally, Phase 4 guarantees that this project transcends academic prototyping by embedding industrial MLOps standards—DVC, MLflow, Pytest, and Docker. 
-
-The immediate next milestones encompass the execution of Kaggle-based training scripts, the registration of the resultant models in MLflow, and the orchestration of the CI/CD pipeline for local Ubuntu inference, culminating in a state-of-the-art, scalable tool for automated Drug Discovery.
+Through the implementation of DVC dataset versioning, decoupled local MLflow logging, and Pytest validation, we transition the modeling from an experimental script into a structured, reproducible, and easily deployable industrial pipeline. Future work will involve conducting wide parameter sweeps using the decoupled MLflow interface and refining the node prediction module for generative drug design.
 
 \end{document}
