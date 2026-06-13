@@ -32,6 +32,8 @@ def main():
                         help="GNN backbone type (gcn, gine, dmpnn)")
     parser.add_argument("--data", type=str, default="preprocessed/test_graphs.pt",
                         help="Path to the test graphs .pt file")
+    parser.add_argument("--log_mlflow", action="store_true",
+                        help="Log evaluation results to local MLflow tracking server")
     args = parser.parse_args()
 
     # Determine model type and checkpoint path
@@ -162,6 +164,34 @@ def main():
     with open(out_results_path, "w") as f:
         json.dump(test_metrics, f, indent=2)
     print(f"\nSaved test metrics summary to: {out_results_path}")
+
+    # 6. Log to MLflow if requested
+    if args.log_mlflow:
+        try:
+            import mlflow
+            print("\nLogging local evaluation to MLflow...")
+            mlflow.set_tracking_uri("sqlite:///mlflow.db")
+            mlflow.set_experiment("pfa_drug_discovery")
+
+            run_name = f"{model_type.upper()}_local_evaluation"
+            with mlflow.start_run(run_name=run_name) as run:
+                # Log model parameters extracted from the checkpoint state if available
+                if isinstance(state, dict) and "cfg" in state:
+                    cfg_params = state["cfg"]
+                    flat_cfg = {k: v for k, v in cfg_params.items() if not isinstance(v, (dict, list))}
+                    mlflow.log_params(flat_cfg)
+                
+                mlflow.log_param("checkpoint_path", str(model_path.resolve()))
+                mlflow.log_param("evaluation_type", "local_test_set")
+                
+                # Log all metrics (both task-specific and mean metrics)
+                mlflow.log_metrics(test_metrics)
+                
+                # Log the JSON results file as an artifact
+                mlflow.log_artifact(str(out_results_path))
+                print(f"✅ Logged evaluation to MLflow! Run ID: {run.info.run_id}")
+        except Exception as e:
+            print(f"Warning: Failed to log to MLflow. Details: {e}")
 
 if __name__ == "__main__":
     main()
